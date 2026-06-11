@@ -1,6 +1,7 @@
 {
   "active": "ds4",
   "stream": true,
+  "show_thinking": true,
   "max_tokens": 2048,
   "temperature": 0.3,
   "max_tool_steps": 8,
@@ -20,6 +21,11 @@
       "api_base": "http://100.95.60.6:11434/v1",
       "api_key": "ollama",
       "model": "llama3.1:70b"
+    },
+    "lfm": {
+      "api_base": "http://100.95.60.6:11434/v1",
+      "api_key": "ollama",
+      "model": "LiquidAI/lfm2.5-1.2b-instruct"
     }
   }
 }

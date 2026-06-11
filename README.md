@@ -97,9 +97,12 @@ machine running it:
   tailnet, then use its IP in `api_base`.
 - **Use a tool-capable model.** Function-calling needs a model whose Ollama
   template supports tools (e.g. `llama3.1`, `qwen3`, `mistral-nemo`,
-  `command-r`). Pure *coding* or *base* models (e.g. `qwen2.5-coder`) may emit
-  tool calls as plain text instead of structured `tool_calls`, so the agent
-  can't act on them.
+  `command-r`, or LiquidAI's tiny **`LiquidAI/lfm2.5-1.2b-instruct`**). Pure
+  *coding* or *base* models (e.g. `qwen2.5-coder`) may emit tool calls as plain
+  text instead of structured `tool_calls`, so the agent can't act on them.
+- **Tiny on-device models:** [LFM2.5](https://ollama.com/LiquidAI) (`lfm2.5-350m`,
+  `lfm2.5-1.2b-instruct`) runs in under 1 GB and does tool-calling — a good fit
+  when you want the brain on a small box too. `ollama pull LiquidAI/lfm2.5-1.2b-instruct`.
 
 Quick switch without editing config:
 
