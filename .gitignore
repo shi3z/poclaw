@@ -1,0 +1,12 @@
+# build output
+/poclaw
+/poclaw-arm
+/poclaw-host
+*.exe
+
+# local config / logs
+*.log
+config.json
+
+# OS cruft
+.DS_Store
