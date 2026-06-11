@@ -30,6 +30,7 @@ CONFIG_PATH = os.path.expanduser("~/.poclaw/config.json")
 DEFAULT_CONFIG = {
     "active": "ds4",
     "stream": True,
+    "show_thinking": True,
     "max_tokens": 2048,
     "temperature": 0.3,
     "max_tool_steps": 8,
@@ -209,8 +210,9 @@ def fetch_models(be):
     return sorted(m.get("id", "") for m in data.get("data", []))
 
 
-def call_streaming(be, cfg, messages, on_content):
-    """Stream SSE, call on_content(delta) per text chunk, return assembled message."""
+def call_streaming(be, cfg, messages, on_reasoning, on_content):
+    """Stream SSE: on_reasoning(delta) for thinking, on_content(delta) for the
+    answer. Returns the assembled assistant message (content + tool_calls)."""
     req = _request(be, cfg, messages, True)
     content = []
     tool_acc = {}   # index -> {id, name, arguments}
@@ -231,6 +233,10 @@ def call_streaming(be, cfg, messages, on_content):
             if not ch:
                 continue
             d = ch[0].get("delta", {})
+            if d.get("reasoning_content"):
+                on_reasoning(d["reasoning_content"])
+            elif d.get("reasoning"):
+                on_reasoning(d["reasoning"])
             if d.get("content"):
                 content.append(d["content"])
                 on_content(d["content"])
@@ -256,17 +262,37 @@ def call_streaming(be, cfg, messages, on_content):
     return msg
 
 
-def converse(be, cfg, messages):
+def print_tool_result(result):
+    result = result.rstrip("\n")
+    if not result:
+        return
+    for ln in result.split("\n"):
+        print("%s  │ %s%s" % (DIM, ln, RST))
+
+
+def converse(label, be, cfg, messages):
+    answer = "%s%s>%s" % (GREEN, label, RST)
     for _ in range(cfg["max_tool_steps"]):
-        labeled = {"v": False}
+        state = {"think": False, "ans": False}
         try:
             if cfg.get("stream"):
-                def on_content(s):
-                    if not labeled["v"]:
-                        sys.stdout.write("%sds4>%s " % (GREEN, RST)); labeled["v"] = True
+                def on_reasoning(s):
+                    if not cfg.get("show_thinking"):
+                        return
+                    if not state["think"]:
+                        sys.stdout.write("%s🤔 " % DIM); state["think"] = True
                     sys.stdout.write(s); sys.stdout.flush()
-                msg = call_streaming(be, cfg, messages, on_content)
-                if labeled["v"]:
+
+                def on_content(s):
+                    if state["think"]:
+                        sys.stdout.write(RST + "\n"); state["think"] = False
+                    if not state["ans"]:
+                        sys.stdout.write(answer + " "); state["ans"] = True
+                    sys.stdout.write(s); sys.stdout.flush()
+                msg = call_streaming(be, cfg, messages, on_reasoning, on_content)
+                if state["think"]:
+                    sys.stdout.write(RST + "\n")
+                if state["ans"]:
                     sys.stdout.write("\n")
             else:
                 msg = call_blocking(be, cfg, messages)
@@ -275,13 +301,17 @@ def converse(be, cfg, messages):
         except Exception as e:
             print("%sエラー: %s%s" % (RED, e, RST)); return messages
 
+        if not cfg.get("stream") and cfg.get("show_thinking"):
+            r = msg.get("reasoning_content") or msg.get("reasoning")
+            if r:
+                print("%s🤔 %s%s" % (DIM, r, RST))
         asst = {"role": "assistant", "content": msg.get("content") or ""}
         if msg.get("tool_calls"):
             asst["tool_calls"] = msg["tool_calls"]
         messages.append(asst)
         if not msg.get("tool_calls"):
             if not cfg.get("stream"):
-                print("%sds4>%s %s" % (GREEN, RST, asst["content"]))
+                print("%s %s" % (answer, asst["content"]))
             return messages
         for tc in msg["tool_calls"]:
             fn = tc.get("function", {}).get("name", "")
@@ -293,6 +323,7 @@ def converse(be, cfg, messages):
             shown = raw if len(raw) <= 100 else raw[:100] + "…"
             print("%s  [tool] %s %s%s" % (DIM, fn, shown, RST))
             result = DISPATCH.get(fn, lambda _a: "(unknown tool)")(a)
+            print_tool_result(result)
             messages.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": result})
     print("%s(stopped: reached max tool steps)%s" % (DIM, RST))
     return messages
@@ -327,6 +358,10 @@ def parse_args(argv):
             ov["stream"] = True
         elif a == "--no-stream":
             ov["stream"] = False
+        elif a == "--think":
+            ov["think"] = True
+        elif a == "--no-think":
+            ov["think"] = False
         elif a in ("--list", "--list-backends"):
             do_list = True
         elif a in ("--help", "-h"):
@@ -352,6 +387,8 @@ def main():
     cfg = load_config()
     if "stream" in ov:
         cfg["stream"] = ov["stream"]
+    if "think" in ov:
+        cfg["show_thinking"] = ov["think"]
     be, active = resolve_backend(cfg, ov)
     if do_list:
         list_backends(cfg, active); return
@@ -361,7 +398,7 @@ def main():
     if one_shot:
         messages = [{"role": "system", "content": cfg["system"]},
                     {"role": "user", "content": one_shot}]
-        converse(be, cfg, messages)
+        converse(active, be, cfg, messages)
         return
 
     # arrow-key history & line editing (stdlib readline); persisted to ~/.poclaw/history
@@ -379,7 +416,7 @@ def main():
     messages = [{"role": "system", "content": cfg["system"]}]
     print("%spoclaw%s (py) → [%s] %s @ %s  (stream %s)" %
           (BOLD, RST, active, be["model"], be["api_base"], "on" if cfg.get("stream") else "off"))
-    print("一行で話しかけてください（↑↓で履歴）。 /backend /models /model /stream /config /tools /reset /exit")
+    print("一行で話しかけてください（↑↓で履歴）。 /backend /models /model /stream /think /config /tools /reset /exit")
     while True:
         try:
             user = input("%syou>%s " % (CYAN, RST)).strip()
@@ -431,13 +468,17 @@ def main():
                 if len(parts) >= 2:
                     cfg["stream"] = parts[1] in ("on", "true")
                 print("  stream=%s" % cfg.get("stream"))
+            elif cmd == "/think":
+                if len(parts) >= 2:
+                    cfg["show_thinking"] = parts[1] in ("on", "true")
+                print("  show_thinking=%s" % cfg.get("show_thinking"))
             else:
                 print("%s不明なコマンド: %s%s" % (RED, cmd, RST))
             continue
         messages.append({"role": "user", "content": user})
         if not cfg.get("stream"):
             print("%s  …考え中…%s" % (DIM, RST))
-        messages = converse(be, cfg, messages)
+        messages = converse(active, be, cfg, messages)
 
 
 if __name__ == "__main__":

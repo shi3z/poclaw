@@ -30,6 +30,7 @@ type Backend struct {
 type Config struct {
 	Active       string             `json:"active"`
 	Stream       bool               `json:"stream"`
+	ShowThinking bool               `json:"show_thinking"`
 	MaxTokens    int                `json:"max_tokens"`
 	Temperature  float64            `json:"temperature"`
 	MaxToolSteps int                `json:"max_tool_steps"`
@@ -41,6 +42,7 @@ func defaultConfig() Config {
 	return Config{
 		Active:       "ds4",
 		Stream:       true,
+		ShowThinking: true,
 		MaxTokens:    2048,
 		Temperature:  0.3,
 		MaxToolSteps: 8,
@@ -163,10 +165,12 @@ type ToolCall struct {
 }
 
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
+	Role             string     `json:"role"`
+	Content          string     `json:"content"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	Reasoning        string     `json:"reasoning,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
 }
 
 type chatRequest struct {
@@ -202,8 +206,10 @@ type deltaToolCall struct {
 type streamChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content   string          `json:"content"`
-			ToolCalls []deltaToolCall `json:"tool_calls"`
+			Content          string          `json:"content"`
+			ReasoningContent string          `json:"reasoning_content"`
+			Reasoning        string          `json:"reasoning"`
+			ToolCalls        []deltaToolCall `json:"tool_calls"`
 		} `json:"delta"`
 	} `json:"choices"`
 }
@@ -435,9 +441,10 @@ func callBlocking(be Backend, cfg Config, messages []Message) (*Message, error) 
 	return &cr.Choices[0].Message, nil
 }
 
-// callStreaming streams the response, invoking onContent for each text delta,
-// and returns the fully-assembled assistant Message (content + tool_calls).
-func callStreaming(be Backend, cfg Config, messages []Message, onContent func(string)) (*Message, error) {
+// callStreaming streams the response, invoking onReasoning for each thinking
+// delta and onContent for each answer delta, and returns the fully-assembled
+// assistant Message (content + tool_calls).
+func callStreaming(be Backend, cfg Config, messages []Message, onReasoning, onContent func(string)) (*Message, error) {
 	req, err := buildRequest(be, cfg, messages, true)
 	if err != nil {
 		return nil, err
@@ -465,6 +472,11 @@ func callStreaming(be Backend, cfg Config, messages []Message, onContent func(st
 			var chunk streamChunk
 			if json.Unmarshal([]byte(payload), &chunk) == nil && len(chunk.Choices) > 0 {
 				d := chunk.Choices[0].Delta
+				if r := d.ReasoningContent; r != "" {
+					onReasoning(r)
+				} else if d.Reasoning != "" {
+					onReasoning(d.Reasoning)
+				}
 				if d.Content != "" {
 					contentB.WriteString(d.Content)
 					onContent(d.Content)
@@ -498,23 +510,54 @@ func callStreaming(be Backend, cfg Config, messages []Message, onContent func(st
 	return msg, nil
 }
 
+// printToolResult shows the raw tool output to the user (not just to the model),
+// dimmed and indented so it reads as a transparency log under the [tool] line.
+func printToolResult(result string) {
+	result = strings.TrimRight(result, "\n")
+	if result == "" {
+		return
+	}
+	for _, ln := range strings.Split(result, "\n") {
+		fmt.Printf("%s  │ %s%s\n", dim, ln, rst)
+	}
+}
+
 // converse runs the agent loop, printing output directly (streamed or not),
-// and returns the updated message slice.
-func converse(be Backend, cfg Config, messages []Message) []Message {
+// and returns the updated message slice. label is the answer prompt (the active
+// backend name), so it tracks backend switches instead of always saying "ds4".
+func converse(label string, be Backend, cfg Config, messages []Message) []Message {
+	answer := green + label + ">" + rst
 	for step := 0; step < cfg.MaxToolSteps; step++ {
 		var msg *Message
 		var err error
-		labeled := false
+		thinkingOpen, answerOpen := false, false
 		if cfg.Stream {
-			onContent := func(s string) {
-				if !labeled {
-					fmt.Printf("%sds4>%s ", green, rst)
-					labeled = true
+			onReasoning := func(s string) {
+				if !cfg.ShowThinking {
+					return
+				}
+				if !thinkingOpen {
+					fmt.Printf("%s🤔 ", dim)
+					thinkingOpen = true
 				}
 				fmt.Print(s)
 			}
-			msg, err = callStreaming(be, cfg, messages, onContent)
-			if labeled {
+			onContent := func(s string) {
+				if thinkingOpen {
+					fmt.Print(rst + "\n")
+					thinkingOpen = false
+				}
+				if !answerOpen {
+					fmt.Print(answer + " ")
+					answerOpen = true
+				}
+				fmt.Print(s)
+			}
+			msg, err = callStreaming(be, cfg, messages, onReasoning, onContent)
+			if thinkingOpen {
+				fmt.Print(rst + "\n")
+			}
+			if answerOpen {
 				fmt.Println()
 			}
 		} else {
@@ -524,6 +567,13 @@ func converse(be Backend, cfg Config, messages []Message) []Message {
 			fmt.Printf("%sエラー: %s%s\n", red, err, rst)
 			return messages
 		}
+		if !cfg.Stream && cfg.ShowThinking {
+			if r := msg.ReasoningContent; r != "" {
+				fmt.Printf("%s🤔 %s%s\n", dim, r, rst)
+			} else if msg.Reasoning != "" {
+				fmt.Printf("%s🤔 %s%s\n", dim, msg.Reasoning, rst)
+			}
+		}
 		asst := Message{Role: "assistant", Content: msg.Content}
 		if len(msg.ToolCalls) > 0 {
 			asst.ToolCalls = msg.ToolCalls
@@ -531,7 +581,7 @@ func converse(be Backend, cfg Config, messages []Message) []Message {
 		messages = append(messages, asst)
 		if len(msg.ToolCalls) == 0 {
 			if !cfg.Stream {
-				fmt.Printf("%sds4>%s %s\n", green, rst, msg.Content)
+				fmt.Printf("%s %s\n", answer, msg.Content)
 			}
 			return messages
 		}
@@ -544,6 +594,7 @@ func converse(be Backend, cfg Config, messages []Message) []Message {
 			}
 			fmt.Printf("%s  [tool] %s %s%s\n", dim, tc.Function.Name, shown, rst)
 			result := dispatch(tc.Function.Name, args)
+			printToolResult(result)
 			messages = append(messages, Message{Role: "tool", ToolCallID: tc.ID, Content: result})
 		}
 	}
@@ -556,6 +607,7 @@ func converse(be Backend, cfg Config, messages []Message) []Message {
 type override struct {
 	backend, apiBase, apiKey, model string
 	stream                          string // "", "on", "off"
+	think                           string // "", "on", "off"
 }
 
 func parseArgs() (ov override, oneshot string, list, help bool) {
@@ -591,6 +643,10 @@ func parseArgs() (ov override, oneshot string, list, help bool) {
 			ov.stream = "on"
 		case a == "--no-stream":
 			ov.stream = "off"
+		case a == "--think":
+			ov.think = "on"
+		case a == "--no-think":
+			ov.think = "off"
 		case a == "--list" || a == "--list-backends":
 			list = true
 		case a == "--help" || a == "-h":
@@ -616,20 +672,26 @@ Flags:
       --api-key KEY            override the API key
   -m, --model NAME             override the model
       --stream / --no-stream   force streaming on/off
+      --think / --no-think     show/hide model thinking (reasoning)
       --list                   list configured backends and exit
   -h, --help                   show this help
 
 Env overrides: POCLAW_BACKEND, POCLAW_API_BASE, POCLAW_API_KEY, POCLAW_MODEL
 Config: ~/.poclaw/config.json
 
-REPL commands: /backend [name]  /model NAME  /stream on|off  /config  /tools  /reset  /exit
+REPL commands: /backend [name]  /models  /model NAME  /stream on|off  /think on|off  /config  /tools  /reset  /exit
 `
 
-func applyStreamOverride(cfg *Config, ov override) {
+func applyOverrides(cfg *Config, ov override) {
 	if ov.stream == "on" {
 		cfg.Stream = true
 	} else if ov.stream == "off" {
 		cfg.Stream = false
+	}
+	if ov.think == "on" {
+		cfg.ShowThinking = true
+	} else if ov.think == "off" {
+		cfg.ShowThinking = false
 	}
 }
 
@@ -652,7 +714,7 @@ func listBackends(cfg Config, active string) {
 func main() {
 	ov, oneshot, list, help := parseArgs()
 	cfg := loadConfig()
-	applyStreamOverride(&cfg, ov)
+	applyOverrides(&cfg, ov)
 	be, active, err := resolveBackend(cfg, ov)
 
 	if help {
@@ -674,7 +736,7 @@ func main() {
 			{Role: "system", Content: cfg.System},
 			{Role: "user", Content: oneshot},
 		}
-		converse(be, cfg, messages)
+		converse(active, be, cfg, messages)
 		return
 	}
 
@@ -685,7 +747,7 @@ func main() {
 		streamLabel = "on"
 	}
 	fmt.Printf("%spoclaw%s (go) → [%s] %s @ %s  (stream %s)\n", bold, rst, active, be.Model, be.APIBase, streamLabel)
-	fmt.Println("一行で話しかけてください（↑↓で履歴）。 /backend /models /model /stream /config /tools /reset /exit")
+	fmt.Println("一行で話しかけてください（↑↓で履歴）。 /backend /models /model /stream /think /config /tools /reset /exit")
 	lr := newLineReader()
 	prompt := cyan + "you>" + rst + " "
 	for {
@@ -720,15 +782,12 @@ func main() {
 				}
 				if len(ms) == 0 {
 					fmt.Println("  (モデルが返りませんでした)")
+					break
 				}
-				for _, m := range ms {
-					mark := "  "
-					if m == be.Model {
-						mark = "* "
-					}
-					fmt.Printf("%s%s\n", mark, m)
+				if pick, ok := selectFromList("models @ "+active, ms, be.Model); ok {
+					be.Model = pick
+					fmt.Printf("(model → %s)\n", be.Model)
 				}
-				fmt.Printf("%s  (/model <名前> で切替)%s\n", dim, rst)
 			case "/backend":
 				if len(parts) < 2 {
 					listBackends(cfg, active)
@@ -750,6 +809,11 @@ func main() {
 					cfg.Stream = parts[1] == "on" || parts[1] == "true"
 				}
 				fmt.Printf("  stream=%v\n", cfg.Stream)
+			case "/think":
+				if len(parts) >= 2 {
+					cfg.ShowThinking = parts[1] == "on" || parts[1] == "true"
+				}
+				fmt.Printf("  show_thinking=%v\n", cfg.ShowThinking)
 			default:
 				fmt.Printf("%s不明なコマンド: %s%s\n", red, parts[0], rst)
 			}
@@ -759,6 +823,6 @@ func main() {
 		if !cfg.Stream {
 			fmt.Printf("%s  …考え中…%s\n", dim, rst)
 		}
-		messages = converse(be, cfg, messages)
+		messages = converse(active, be, cfg, messages)
 	}
 }

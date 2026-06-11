@@ -188,6 +188,113 @@ func (lr *lineReader) ReadLine(prompt string) (string, bool) {
 	}
 }
 
+// selectFromList shows an arrow-key selectable list (with a scrolling window for
+// small screens) and returns the chosen item. ok=false on cancel. On a non-tty it
+// just prints the list and returns ("", false).
+func selectFromList(title string, items []string, current string) (string, bool) {
+	if len(items) == 0 {
+		return "", false
+	}
+	restore, err := makeRaw(os.Stdin.Fd())
+	if err != nil {
+		fmt.Printf("%s%s%s\n", dim, title, rst)
+		for _, it := range items {
+			mark := "  "
+			if it == current {
+				mark = "* "
+			}
+			fmt.Println(mark + it)
+		}
+		return "", false
+	}
+	defer restore()
+
+	readByte := func() (byte, bool) {
+		b := make([]byte, 1)
+		n, e := os.Stdin.Read(b)
+		if n == 0 || e != nil {
+			return 0, false
+		}
+		return b[0], true
+	}
+	sel := 0
+	for i, it := range items {
+		if it == current {
+			sel = i
+		}
+	}
+	rows := len(items)
+	if rows > 12 {
+		rows = 12
+	}
+	top := 0
+	adjust := func() {
+		if sel < top {
+			top = sel
+		}
+		if sel >= top+rows {
+			top = sel - rows + 1
+		}
+	}
+	adjust()
+	fmt.Printf("%s%s  (↑↓ 選択 / Enter 決定 / q キャンセル)%s\r\n", dim, title, rst)
+	drawn := false
+	draw := func() {
+		if drawn {
+			fmt.Printf("\x1b[%dA", rows)
+		}
+		drawn = true
+		for i := 0; i < rows; i++ {
+			idx := top + i
+			if idx == sel {
+				fmt.Printf("\r\x1b[K%s❯ %s%s\r\n", cyan, items[idx], rst)
+			} else {
+				fmt.Printf("\r\x1b[K  %s\r\n", items[idx])
+			}
+		}
+	}
+	draw()
+	for {
+		c, ok := readByte()
+		if !ok {
+			return "", false
+		}
+		switch c {
+		case 13, 10:
+			return items[sel], true
+		case 3, 'q':
+			return "", false
+		case 'k':
+			if sel > 0 {
+				sel--
+				adjust()
+				draw()
+			}
+		case 'j':
+			if sel < len(items)-1 {
+				sel++
+				adjust()
+				draw()
+			}
+		case 27:
+			c1, ok1 := readByte()
+			if !ok1 || (c1 != '[' && c1 != 'O') {
+				continue
+			}
+			c2, _ := readByte()
+			if c2 == 'A' && sel > 0 {
+				sel--
+				adjust()
+				draw()
+			} else if c2 == 'B' && sel < len(items)-1 {
+				sel++
+				adjust()
+				draw()
+			}
+		}
+	}
+}
+
 // decodeRune assembles a full UTF-8 rune given its first byte and a byte reader
 // (needed because raw mode delivers multibyte input one byte at a time).
 func decodeRune(first byte, next func() (byte, bool)) rune {
