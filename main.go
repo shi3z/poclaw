@@ -1,6 +1,7 @@
 // poclaw — a tiny single-binary agent for the Pomera DM200, inspired by sipeed/picoclaw.
-// Talks to a DS4 (DwarfStar4 / DeepSeek V4 Flash) OpenAI-compatible server.
-// Pure Go standard library, no external deps. Cross-compiled for linux/arm (GOARM=7).
+// Talks to any OpenAI-compatible chat endpoint: DS4 (DwarfStar4 / DeepSeek V4 Flash),
+// Ollama, vLLM, LM Studio, etc. Switch backends via config, env vars, or CLI flags.
+// Streaming on by default. Pure Go standard library, no external deps.
 package main
 
 import (
@@ -13,27 +14,33 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
 
 // ---------- config ----------
 
+type Backend struct {
+	APIBase string `json:"api_base"`
+	APIKey  string `json:"api_key"`
+	Model   string `json:"model"`
+}
+
 type Config struct {
-	APIBase      string  `json:"api_base"`
-	APIKey       string  `json:"api_key"`
-	Model        string  `json:"model"`
-	MaxTokens    int     `json:"max_tokens"`
-	Temperature  float64 `json:"temperature"`
-	MaxToolSteps int     `json:"max_tool_steps"`
-	System       string  `json:"system"`
+	Active       string             `json:"active"`
+	Stream       bool               `json:"stream"`
+	MaxTokens    int                `json:"max_tokens"`
+	Temperature  float64            `json:"temperature"`
+	MaxToolSteps int                `json:"max_tool_steps"`
+	System       string             `json:"system"`
+	Backends     map[string]Backend `json:"backends"`
 }
 
 func defaultConfig() Config {
 	return Config{
-		APIBase:      "http://100.75.236.123:8090/v1",
-		APIKey:       "dsv4-local",
-		Model:        "deepseek-v4-flash",
+		Active:       "ds4",
+		Stream:       true,
 		MaxTokens:    2048,
 		Temperature:  0.3,
 		MaxToolSteps: 8,
@@ -42,6 +49,18 @@ func defaultConfig() Config {
 			"files through the provided tools to inspect and operate this machine. " +
 			"Prefer one focused tool call at a time. Keep answers concise. " +
 			"When the user writes Japanese, answer in Japanese.",
+		Backends: map[string]Backend{
+			"ds4": {
+				APIBase: "http://100.75.236.123:8090/v1",
+				APIKey:  "dsv4-local",
+				Model:   "deepseek-v4-flash",
+			},
+			"ollama": {
+				APIBase: "http://localhost:11434/v1",
+				APIKey:  "ollama",
+				Model:   "qwen2.5-coder:32b",
+			},
+		},
 	}
 }
 
@@ -50,20 +69,86 @@ func configPath() string {
 	return filepath.Join(home, ".poclaw", "config.json")
 }
 
+// loadConfig reads ~/.poclaw/config.json, migrating the old flat format
+// ({api_base,api_key,model} at top level) into a "default" backend.
 func loadConfig() Config {
 	cfg := defaultConfig()
 	p := configPath()
-	if b, err := os.ReadFile(p); err == nil {
-		// overlay user values on defaults
-		_ = json.Unmarshal(b, &cfg)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		writeConfig(cfg)
 		return cfg
 	}
-	// write defaults on first run
+	// migration: detect legacy flat config
+	var raw map[string]json.RawMessage
+	_ = json.Unmarshal(b, &raw)
+	if _, hasBackends := raw["backends"]; !hasBackends {
+		if _, hasBase := raw["api_base"]; hasBase {
+			var legacy Backend
+			_ = json.Unmarshal(b, &legacy)
+			_ = json.Unmarshal(b, &cfg) // pick up shared fields (system, temperature, ...)
+			cfg.Backends = map[string]Backend{"default": legacy, "ollama": defaultConfig().Backends["ollama"]}
+			cfg.Active = "default"
+			writeConfig(cfg)
+			return cfg
+		}
+	}
+	_ = json.Unmarshal(b, &cfg)
+	if cfg.Backends == nil {
+		cfg.Backends = defaultConfig().Backends
+	}
+	return cfg
+}
+
+func writeConfig(cfg Config) {
+	p := configPath()
 	_ = os.MkdirAll(filepath.Dir(p), 0o755)
 	if b, err := json.MarshalIndent(cfg, "", "  "); err == nil {
 		_ = os.WriteFile(p, b, 0o644)
 	}
-	return cfg
+}
+
+// resolveBackend picks the active backend and applies env + CLI overrides.
+func resolveBackend(cfg Config, ov override) (Backend, string, error) {
+	name := cfg.Active
+	if v := os.Getenv("POCLAW_BACKEND"); v != "" {
+		name = v
+	}
+	if ov.backend != "" {
+		name = ov.backend
+	}
+	be, ok := cfg.Backends[name]
+	if !ok {
+		// fall back to any backend so explicit api-base overrides still work
+		for k, v := range cfg.Backends {
+			name, be = k, v
+			break
+		}
+	}
+	// env overrides
+	if v := os.Getenv("POCLAW_API_BASE"); v != "" {
+		be.APIBase = v
+	}
+	if v := os.Getenv("POCLAW_API_KEY"); v != "" {
+		be.APIKey = v
+	}
+	if v := os.Getenv("POCLAW_MODEL"); v != "" {
+		be.Model = v
+	}
+	// CLI overrides (highest priority)
+	if ov.apiBase != "" {
+		be.APIBase = ov.apiBase
+	}
+	if ov.apiKey != "" {
+		be.APIKey = ov.apiKey
+	}
+	if ov.model != "" {
+		be.Model = ov.model
+	}
+	if be.APIBase == "" {
+		return be, name, fmt.Errorf("no api_base for backend %q", name)
+	}
+	return be, name, nil
 }
 
 // ---------- chat types (OpenAI-compatible) ----------
@@ -101,6 +186,26 @@ type chatResponse struct {
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
+}
+
+// streaming chunk
+type deltaToolCall struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type streamChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content   string          `json:"content"`
+			ToolCalls []deltaToolCall `json:"tool_calls"`
+		} `json:"delta"`
+	} `json:"choices"`
 }
 
 // ---------- tools ----------
@@ -244,27 +349,74 @@ const (
 	rst   = "\033[0m"
 )
 
-var httpClient = &http.Client{Timeout: 300 * time.Second}
+var (
+	blockingClient = &http.Client{Timeout: 300 * time.Second}
+	streamClient   = &http.Client{Timeout: 0} // no overall timeout for SSE
+)
 
-func callLLM(cfg Config, messages []Message) (*Message, error) {
+func buildRequest(be Backend, cfg Config, messages []Message, stream bool) (*http.Request, error) {
 	reqBody := chatRequest{
-		Model:       cfg.Model,
+		Model:       be.Model,
 		Messages:    messages,
 		Tools:       tools,
 		ToolChoice:  "auto",
 		MaxTokens:   cfg.MaxTokens,
 		Temperature: cfg.Temperature,
-		Stream:      false,
+		Stream:      stream,
 	}
 	b, _ := json.Marshal(reqBody)
-	url := strings.TrimRight(cfg.APIBase, "/") + "/chat/completions"
+	url := strings.TrimRight(be.APIBase, "/") + "/chat/completions"
 	req, err := http.NewRequest("POST", url, bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
-	resp, err := httpClient.Do(req)
+	if be.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+be.APIKey)
+	}
+	return req, nil
+}
+
+type modelsResp struct {
+	Data []struct {
+		ID string `json:"id"`
+	} `json:"data"`
+}
+
+// fetchModels lists model IDs the backend advertises at GET /v1/models.
+func fetchModels(be Backend) ([]string, error) {
+	url := strings.TrimRight(be.APIBase, "/") + "/models"
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if be.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+be.APIKey)
+	}
+	resp, err := blockingClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	var mr modelsResp
+	if err := json.Unmarshal(data, &mr); err != nil {
+		return nil, fmt.Errorf("%s", truncate(string(data)))
+	}
+	out := make([]string, 0, len(mr.Data))
+	for _, m := range mr.Data {
+		out = append(out, m.ID)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func callBlocking(be Backend, cfg Config, messages []Message) (*Message, error) {
+	req, err := buildRequest(be, cfg, messages, false)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := blockingClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -283,11 +435,94 @@ func callLLM(cfg Config, messages []Message) (*Message, error) {
 	return &cr.Choices[0].Message, nil
 }
 
-func runAgent(cfg Config, messages []Message) (string, []Message) {
+// callStreaming streams the response, invoking onContent for each text delta,
+// and returns the fully-assembled assistant Message (content + tool_calls).
+func callStreaming(be Backend, cfg Config, messages []Message, onContent func(string)) (*Message, error) {
+	req, err := buildRequest(be, cfg, messages, true)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(data)))
+	}
+	reader := bufio.NewReader(resp.Body)
+	var contentB strings.Builder
+	toolAcc := map[int]*ToolCall{}
+	var order []int
+	for {
+		line, rerr := reader.ReadString('\n')
+		if s := strings.TrimRight(line, "\r\n"); strings.HasPrefix(s, "data:") {
+			payload := strings.TrimSpace(s[len("data:"):])
+			if payload == "[DONE]" {
+				break
+			}
+			var chunk streamChunk
+			if json.Unmarshal([]byte(payload), &chunk) == nil && len(chunk.Choices) > 0 {
+				d := chunk.Choices[0].Delta
+				if d.Content != "" {
+					contentB.WriteString(d.Content)
+					onContent(d.Content)
+				}
+				for _, tc := range d.ToolCalls {
+					acc, ok := toolAcc[tc.Index]
+					if !ok {
+						acc = &ToolCall{Type: "function"}
+						toolAcc[tc.Index] = acc
+						order = append(order, tc.Index)
+					}
+					if tc.ID != "" {
+						acc.ID = tc.ID
+					}
+					if tc.Function.Name != "" {
+						acc.Function.Name = tc.Function.Name
+					}
+					acc.Function.Arguments += tc.Function.Arguments
+				}
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	msg := &Message{Role: "assistant", Content: contentB.String()}
+	sort.Ints(order)
+	for _, idx := range order {
+		msg.ToolCalls = append(msg.ToolCalls, *toolAcc[idx])
+	}
+	return msg, nil
+}
+
+// converse runs the agent loop, printing output directly (streamed or not),
+// and returns the updated message slice.
+func converse(be Backend, cfg Config, messages []Message) []Message {
 	for step := 0; step < cfg.MaxToolSteps; step++ {
-		msg, err := callLLM(cfg, messages)
+		var msg *Message
+		var err error
+		labeled := false
+		if cfg.Stream {
+			onContent := func(s string) {
+				if !labeled {
+					fmt.Printf("%sds4>%s ", green, rst)
+					labeled = true
+				}
+				fmt.Print(s)
+			}
+			msg, err = callStreaming(be, cfg, messages, onContent)
+			if labeled {
+				fmt.Println()
+			}
+		} else {
+			msg, err = callBlocking(be, cfg, messages)
+		}
 		if err != nil {
-			return red + "エラー: " + err.Error() + rst, messages
+			fmt.Printf("%sエラー: %s%s\n", red, err, rst)
+			return messages
 		}
 		asst := Message{Role: "assistant", Content: msg.Content}
 		if len(msg.ToolCalls) > 0 {
@@ -295,7 +530,10 @@ func runAgent(cfg Config, messages []Message) (string, []Message) {
 		}
 		messages = append(messages, asst)
 		if len(msg.ToolCalls) == 0 {
-			return asst.Content, messages
+			if !cfg.Stream {
+				fmt.Printf("%sds4>%s %s\n", green, rst, msg.Content)
+			}
+			return messages
 		}
 		for _, tc := range msg.ToolCalls {
 			var args map[string]interface{}
@@ -306,65 +544,221 @@ func runAgent(cfg Config, messages []Message) (string, []Message) {
 			}
 			fmt.Printf("%s  [tool] %s %s%s\n", dim, tc.Function.Name, shown, rst)
 			result := dispatch(tc.Function.Name, args)
-			messages = append(messages, Message{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Content:    result,
-			})
+			messages = append(messages, Message{Role: "tool", ToolCallID: tc.ID, Content: result})
 		}
 	}
-	return "(stopped: reached max tool steps)", messages
+	fmt.Printf("%s(stopped: reached max tool steps)%s\n", dim, rst)
+	return messages
 }
 
-// ---------- main ----------
+// ---------- CLI ----------
+
+type override struct {
+	backend, apiBase, apiKey, model string
+	stream                          string // "", "on", "off"
+}
+
+func parseArgs() (ov override, oneshot string, list, help bool) {
+	args := os.Args[1:]
+	val := func(i *int) string {
+		if *i+1 < len(args) {
+			*i++
+			return args[*i]
+		}
+		return ""
+	}
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		switch {
+		case a == "--backend" || a == "-b":
+			ov.backend = val(&i)
+		case strings.HasPrefix(a, "--backend="):
+			ov.backend = a[len("--backend="):]
+		case a == "--api-base":
+			ov.apiBase = val(&i)
+		case strings.HasPrefix(a, "--api-base="):
+			ov.apiBase = a[len("--api-base="):]
+		case a == "--api-key":
+			ov.apiKey = val(&i)
+		case strings.HasPrefix(a, "--api-key="):
+			ov.apiKey = a[len("--api-key="):]
+		case a == "--model" || a == "-m":
+			ov.model = val(&i)
+		case strings.HasPrefix(a, "--model="):
+			ov.model = a[len("--model="):]
+		case a == "--stream":
+			ov.stream = "on"
+		case a == "--no-stream":
+			ov.stream = "off"
+		case a == "--list" || a == "--list-backends":
+			list = true
+		case a == "--help" || a == "-h":
+			help = true
+		default:
+			oneshot = strings.Join(args[i:], " ")
+			return
+		}
+		i++
+	}
+	return
+}
+
+const usage = `poclaw — tiny agent for the Pomera DM200 (any OpenAI-compatible backend)
+
+Usage:
+  poclaw [flags] ["one-shot prompt"]
+  poclaw                       interactive REPL
+
+Flags:
+  -b, --backend NAME           use a named backend from config (e.g. ds4, ollama)
+      --api-base URL           override the endpoint base URL (…/v1)
+      --api-key KEY            override the API key
+  -m, --model NAME             override the model
+      --stream / --no-stream   force streaming on/off
+      --list                   list configured backends and exit
+  -h, --help                   show this help
+
+Env overrides: POCLAW_BACKEND, POCLAW_API_BASE, POCLAW_API_KEY, POCLAW_MODEL
+Config: ~/.poclaw/config.json
+
+REPL commands: /backend [name]  /model NAME  /stream on|off  /config  /tools  /reset  /exit
+`
+
+func applyStreamOverride(cfg *Config, ov override) {
+	if ov.stream == "on" {
+		cfg.Stream = true
+	} else if ov.stream == "off" {
+		cfg.Stream = false
+	}
+}
+
+func listBackends(cfg Config, active string) {
+	names := make([]string, 0, len(cfg.Backends))
+	for k := range cfg.Backends {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		mark := "  "
+		if n == active {
+			mark = "* "
+		}
+		be := cfg.Backends[n]
+		fmt.Printf("%s%-10s %s  (%s)\n", mark, n, be.Model, be.APIBase)
+	}
+}
 
 func main() {
+	ov, oneshot, list, help := parseArgs()
 	cfg := loadConfig()
+	applyStreamOverride(&cfg, ov)
+	be, active, err := resolveBackend(cfg, ov)
+
+	if help {
+		fmt.Print(usage)
+		return
+	}
+	if list {
+		listBackends(cfg, active)
+		return
+	}
+	if err != nil {
+		fmt.Printf("%sconfig error: %s%s\n", red, err, rst)
+		os.Exit(1)
+	}
 
 	// one-shot mode
-	if len(os.Args) > 1 {
+	if oneshot != "" {
 		messages := []Message{
 			{Role: "system", Content: cfg.System},
-			{Role: "user", Content: strings.Join(os.Args[1:], " ")},
+			{Role: "user", Content: oneshot},
 		}
-		reply, _ := runAgent(cfg, messages)
-		fmt.Println(reply)
+		converse(be, cfg, messages)
 		return
 	}
 
 	// REPL
 	messages := []Message{{Role: "system", Content: cfg.System}}
-	fmt.Printf("%spoclaw%s (go) → %s @ %s\n", bold, rst, cfg.Model, cfg.APIBase)
-	fmt.Println("一行で話しかけてください。 /tools 一覧  /reset 履歴クリア  /exit 終了")
-	in := bufio.NewReader(os.Stdin)
+	streamLabel := "off"
+	if cfg.Stream {
+		streamLabel = "on"
+	}
+	fmt.Printf("%spoclaw%s (go) → [%s] %s @ %s  (stream %s)\n", bold, rst, active, be.Model, be.APIBase, streamLabel)
+	fmt.Println("一行で話しかけてください（↑↓で履歴）。 /backend /models /model /stream /config /tools /reset /exit")
+	lr := newLineReader()
+	prompt := cyan + "you>" + rst + " "
 	for {
-		fmt.Printf("%syou>%s ", cyan, rst)
-		line, err := in.ReadString('\n')
-		if err != nil { // EOF / Ctrl-D
-			fmt.Println()
+		line, ok := lr.ReadLine(prompt)
+		if !ok {
 			break
 		}
 		user := strings.TrimSpace(line)
 		if user == "" {
 			continue
 		}
-		switch user {
-		case "/exit", "/quit":
-			return
-		case "/reset":
-			messages = []Message{{Role: "system", Content: cfg.System}}
-			fmt.Println("(履歴をクリアしました)")
-			continue
-		case "/tools":
-			for _, t := range tools {
-				fmt.Printf("  - %s: %s\n", t.Function.Name, t.Function.Description)
+		// commands
+		if strings.HasPrefix(user, "/") {
+			parts := strings.Fields(user)
+			switch parts[0] {
+			case "/exit", "/quit":
+				return
+			case "/reset":
+				messages = []Message{{Role: "system", Content: cfg.System}}
+				fmt.Println("(履歴をクリアしました)")
+			case "/tools":
+				for _, t := range tools {
+					fmt.Printf("  - %s: %s\n", t.Function.Name, t.Function.Description)
+				}
+			case "/config":
+				fmt.Printf("  backend=%s  model=%s  api_base=%s  stream=%v\n", active, be.Model, be.APIBase, cfg.Stream)
+			case "/models":
+				ms, ferr := fetchModels(be)
+				if ferr != nil {
+					fmt.Printf("%sモデル取得失敗: %s%s\n", red, ferr, rst)
+					break
+				}
+				if len(ms) == 0 {
+					fmt.Println("  (モデルが返りませんでした)")
+				}
+				for _, m := range ms {
+					mark := "  "
+					if m == be.Model {
+						mark = "* "
+					}
+					fmt.Printf("%s%s\n", mark, m)
+				}
+				fmt.Printf("%s  (/model <名前> で切替)%s\n", dim, rst)
+			case "/backend":
+				if len(parts) < 2 {
+					listBackends(cfg, active)
+				} else if nb, ok := cfg.Backends[parts[1]]; ok {
+					active, be = parts[1], nb
+					fmt.Printf("(backend → %s: %s @ %s)\n", active, be.Model, be.APIBase)
+				} else {
+					fmt.Printf("%s不明なbackend: %s%s\n", red, parts[1], rst)
+				}
+			case "/model":
+				if len(parts) >= 2 {
+					be.Model = parts[1]
+					fmt.Printf("(model → %s)\n", be.Model)
+				} else {
+					fmt.Printf("  model=%s\n", be.Model)
+				}
+			case "/stream":
+				if len(parts) >= 2 {
+					cfg.Stream = parts[1] == "on" || parts[1] == "true"
+				}
+				fmt.Printf("  stream=%v\n", cfg.Stream)
+			default:
+				fmt.Printf("%s不明なコマンド: %s%s\n", red, parts[0], rst)
 			}
 			continue
 		}
 		messages = append(messages, Message{Role: "user", Content: user})
-		fmt.Printf("%s  …考え中…%s\n", dim, rst)
-		var reply string
-		reply, messages = runAgent(cfg, messages)
-		fmt.Printf("%sds4>%s %s\n", green, rst, reply)
+		if !cfg.Stream {
+			fmt.Printf("%s  …考え中…%s\n", dim, rst)
+		}
+		messages = converse(be, cfg, messages)
 	}
 }

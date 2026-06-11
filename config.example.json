@@ -1,0 +1,25 @@
+{
+  "active": "ds4",
+  "stream": true,
+  "max_tokens": 2048,
+  "temperature": 0.3,
+  "max_tool_steps": 8,
+  "system": "You are poclaw, a tiny helpful agent running ON a Pomera DM200 (Debian 11, ARMv7, 1GB RAM). You can run shell commands and read/write files through the provided tools to inspect and operate this machine. Prefer one focused tool call at a time. Keep answers concise. When the user writes Japanese, answer in Japanese.",
+  "backends": {
+    "ds4": {
+      "api_base": "http://100.75.236.123:8090/v1",
+      "api_key": "dsv4-local",
+      "model": "deepseek-v4-flash"
+    },
+    "ollama": {
+      "api_base": "http://localhost:11434/v1",
+      "api_key": "ollama",
+      "model": "llama3.1"
+    },
+    "ollama-remote": {
+      "api_base": "http://100.95.60.6:11434/v1",
+      "api_key": "ollama",
+      "model": "llama3.1:70b"
+    }
+  }
+}
